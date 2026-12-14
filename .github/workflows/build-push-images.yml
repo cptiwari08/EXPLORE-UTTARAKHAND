@@ -1,0 +1,102 @@
+name: Build and push Explore Uttarakhand images
+
+on:
+  workflow_call:
+    inputs:
+      api_base_url:
+        description: Public API URL baked into the frontend image.
+        required: true
+        type: string
+    outputs:
+      api_image:
+        description: API image tagged with the commit SHA.
+        value: ${{ jobs.build.outputs.api_image }}
+      web_image:
+        description: Web image tagged with the commit SHA.
+        value: ${{ jobs.build.outputs.web_image }}
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r backend/requirements.txt
+      - run: cd backend && pytest
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: cd frontend && npm ci && npm run build
+        env:
+          VITE_API_URL: ${{ inputs.api_base_url }}
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      api_image: ${{ steps.images.outputs.api_image }}
+      web_image: ${{ steps.images.outputs.web_image }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign in to ACR
+        env:
+          ACR_NAME: ${{ vars.ACR_NAME }}
+        run: |
+          if [ -z "$ACR_NAME" ]; then
+            echo "Set the ACR_NAME repository variable." >&2
+            exit 1
+          fi
+          az acr login --name "$ACR_NAME"
+          ACR_LOGIN_SERVER=$(az acr show --name "$ACR_NAME" --query loginServer --output tsv)
+          echo "ACR_LOGIN_SERVER=$ACR_LOGIN_SERVER" >> "$GITHUB_ENV"
+      - name: Build and push images
+        id: images
+        env:
+          API_BASE_URL: ${{ inputs.api_base_url }}
+          RAZORPAY_KEY_ID: ${{ vars.VITE_RAZORPAY_KEY_ID }}
+        run: |
+          if [ -z "$API_BASE_URL" ]; then
+            echo "The frontend API base URL must be configured for this target." >&2
+            exit 1
+          fi
+          API_IMAGE="$ACR_LOGIN_SERVER/explore-api:$GITHUB_SHA"
+          WEB_IMAGE="$ACR_LOGIN_SERVER/explore-web:$GITHUB_SHA"
+          docker build --tag "$API_IMAGE" ./backend
+          docker build --tag "$WEB_IMAGE" \
+            --build-arg "VITE_API_URL=$API_BASE_URL" \
+            --build-arg "VITE_RAZORPAY_KEY_ID=$RAZORPAY_KEY_ID" \
+            ./frontend
+          docker push "$API_IMAGE"
+          docker push "$WEB_IMAGE"
+          {
+            echo "api_image=$API_IMAGE"
+            echo "web_image=$WEB_IMAGE"
+          } >> "$GITHUB_OUTPUT"
+      - name: Publish image summary
+        env:
+          API_BASE_URL: ${{ inputs.api_base_url }}
+          API_IMAGE: ${{ steps.images.outputs.api_image }}
+          WEB_IMAGE: ${{ steps.images.outputs.web_image }}
+        run: |
+          {
+            echo "## Deployment candidate"
+            echo ""
+            echo "- Commit: \`$GITHUB_SHA\`"
+            echo "- API image: \`$API_IMAGE\`"
+            echo "- Web image: \`$WEB_IMAGE\`"
+            echo "- Frontend API URL: \`$API_BASE_URL\`"
+            echo "- Production deployment remains gated by the target GitHub Environment."
+          } >> "$GITHUB_STEP_SUMMARY"

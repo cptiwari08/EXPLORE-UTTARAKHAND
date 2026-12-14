@@ -1,0 +1,14 @@
+services:
+  api:
+    image: ${API_IMAGE:?Set API_IMAGE to a published API image}
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      PORT: "8000"
+    ports:
+      - "8000:8000"
+  web:
+    image: ${WEB_IMAGE:?Set WEB_IMAGE to a published frontend image}
+    restart: unless-stopped
+    ports:
+      - "80:80"

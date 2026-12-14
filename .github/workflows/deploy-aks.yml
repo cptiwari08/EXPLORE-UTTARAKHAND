@@ -1,0 +1,82 @@
+name: Deploy to Azure Kubernetes Service
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  images:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/build-push-images.yml
+    with:
+      api_base_url: ${{ vars.AKS_API_URL }}
+    secrets: inherit
+
+  deployment-plan:
+    needs: images
+    runs-on: ubuntu-latest
+    steps:
+      - name: Summarize AKS deployment
+        env:
+          API_IMAGE: ${{ needs.images.outputs.api_image }}
+          WEB_IMAGE: ${{ needs.images.outputs.web_image }}
+          RESOURCE_GROUP: ${{ vars.AKS_RESOURCE_GROUP }}
+          CLUSTER: ${{ vars.AKS_CLUSTER_NAME }}
+          NAMESPACE: ${{ vars.AKS_NAMESPACE }}
+          API_DEPLOYMENT: ${{ vars.AKS_API_DEPLOYMENT }}
+          WEB_DEPLOYMENT: ${{ vars.AKS_WEB_DEPLOYMENT }}
+        run: |
+          {
+            echo "## AKS deployment plan"
+            echo ""
+            echo "- Cluster: \`$CLUSTER\` in \`$RESOURCE_GROUP\`"
+            echo "- Namespace: \`$NAMESPACE\`"
+            echo "- API deployment: \`$API_DEPLOYMENT\` will use \`$API_IMAGE\`"
+            echo "- Frontend deployment: \`$WEB_DEPLOYMENT\` will use \`$WEB_IMAGE\`"
+            echo "- Existing deployments and their secrets/configuration are preserved."
+            echo "- Deployment waits for approval in the \`production-aks\` environment."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    needs: [images, deployment-plan]
+    runs-on: ubuntu-latest
+    environment: production-aks
+    steps:
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Update AKS deployments
+        env:
+          API_IMAGE: ${{ needs.images.outputs.api_image }}
+          WEB_IMAGE: ${{ needs.images.outputs.web_image }}
+          RESOURCE_GROUP: ${{ vars.AKS_RESOURCE_GROUP }}
+          CLUSTER: ${{ vars.AKS_CLUSTER_NAME }}
+          NAMESPACE: ${{ vars.AKS_NAMESPACE }}
+          API_DEPLOYMENT: ${{ vars.AKS_API_DEPLOYMENT }}
+          WEB_DEPLOYMENT: ${{ vars.AKS_WEB_DEPLOYMENT }}
+          API_CONTAINER: ${{ vars.AKS_API_CONTAINER }}
+          WEB_CONTAINER: ${{ vars.AKS_WEB_CONTAINER }}
+        run: |
+          for value in "$RESOURCE_GROUP" "$CLUSTER" "$NAMESPACE" "$API_DEPLOYMENT" \
+            "$WEB_DEPLOYMENT" "$API_CONTAINER" "$WEB_CONTAINER"; do
+            if [ -z "$value" ]; then
+              echo "Configure all AKS repository variables before deploying." >&2
+              exit 1
+            fi
+          done
+          az aks install-cli
+          az aks get-credentials --resource-group "$RESOURCE_GROUP" --name "$CLUSTER" \
+            --overwrite-existing
+          kubectl set image --namespace "$NAMESPACE" \
+            "deployment/$API_DEPLOYMENT" "$API_CONTAINER=$API_IMAGE"
+          kubectl set image --namespace "$NAMESPACE" \
+            "deployment/$WEB_DEPLOYMENT" "$WEB_CONTAINER=$WEB_IMAGE"
+          kubectl rollout status --namespace "$NAMESPACE" \
+            "deployment/$API_DEPLOYMENT" --timeout=5m
+          kubectl rollout status --namespace "$NAMESPACE" \
+            "deployment/$WEB_DEPLOYMENT" --timeout=5m

@@ -1,0 +1,86 @@
+name: Deploy to Azure Linux VM
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  images:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/build-push-images.yml
+    with:
+      api_base_url: ${{ vars.VM_API_URL }}
+    secrets: inherit
+
+  deployment-plan:
+    needs: images
+    runs-on: ubuntu-latest
+    steps:
+      - name: Summarize VM deployment
+        env:
+          API_IMAGE: ${{ needs.images.outputs.api_image }}
+          WEB_IMAGE: ${{ needs.images.outputs.web_image }}
+          VM_HOST: ${{ vars.VM_HOST }}
+          APP_DIRECTORY: ${{ vars.VM_APP_DIRECTORY }}
+        run: |
+          {
+            echo "## VM deployment plan"
+            echo ""
+            echo "- Linux VM: \`$VM_HOST\`"
+            echo "- Compose directory: \`$APP_DIRECTORY\`"
+            echo "- API image: \`$API_IMAGE\`"
+            echo "- Frontend image: \`$WEB_IMAGE\`"
+            echo "- The VM's existing \`.env\` file is retained."
+            echo "- Deployment waits for approval in the \`production-vm\` environment."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    needs: [images, deployment-plan]
+    runs-on: ubuntu-latest
+    environment: production-vm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.VM_SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ vars.VM_SSH_KNOWN_HOSTS }}
+        run: |
+          if [ -z "$SSH_PRIVATE_KEY" ] || [ -z "$SSH_KNOWN_HOSTS" ]; then
+            echo "Configure VM_SSH_PRIVATE_KEY and VM_SSH_KNOWN_HOSTS." >&2
+            exit 1
+          fi
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+      - name: Deploy Compose images
+        env:
+          API_IMAGE: ${{ needs.images.outputs.api_image }}
+          WEB_IMAGE: ${{ needs.images.outputs.web_image }}
+          VM_HOST: ${{ vars.VM_HOST }}
+          VM_USER: ${{ vars.VM_USER }}
+          APP_DIRECTORY: ${{ vars.VM_APP_DIRECTORY }}
+          ACR_NAME: ${{ vars.ACR_NAME }}
+        run: |
+          for value in "$VM_HOST" "$VM_USER" "$APP_DIRECTORY" "$ACR_NAME"; do
+            if [ -z "$value" ]; then
+              echo "Configure the VM deployment variables before deploying." >&2
+              exit 1
+            fi
+          done
+          if [[ ! "$APP_DIRECTORY" =~ ^/[a-zA-Z0-9._/-]+$ ]]; then
+            echo "VM_APP_DIRECTORY must be an absolute path without shell metacharacters." >&2
+            exit 1
+          fi
+          REMOTE="$VM_USER@$VM_HOST"
+          ssh "$REMOTE" "mkdir -p '$APP_DIRECTORY'"
+          scp deploy/vm/docker-compose.yml "$REMOTE:$APP_DIRECTORY/docker-compose.yml"
+          ssh "$REMOTE" "cd '$APP_DIRECTORY' && test -f .env && \
+            az login --identity --allow-no-subscriptions >/dev/null && \
+            az acr login --name '$ACR_NAME' >/dev/null && \
+            API_IMAGE='$API_IMAGE' WEB_IMAGE='$WEB_IMAGE' docker compose pull && \
+            API_IMAGE='$API_IMAGE' WEB_IMAGE='$WEB_IMAGE' docker compose up -d --remove-orphans"

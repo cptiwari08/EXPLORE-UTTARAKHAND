@@ -1,0 +1,5 @@
+project = "explore-uttarakhand"
+location = "Central India"
+db_admin = "exploreadmin"
+db_password = "REPLACE_WITH_STRONG_RANDOM_PASSWORD"
+db_sku = "B_Standard_B1ms"

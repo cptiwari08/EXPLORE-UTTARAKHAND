@@ -1,0 +1,79 @@
+name: Deploy to Azure App Service
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  images:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/build-push-images.yml
+    with:
+      api_base_url: ${{ vars.APP_SERVICE_API_URL }}
+    secrets: inherit
+
+  deployment-plan:
+    needs: images
+    runs-on: ubuntu-latest
+    steps:
+      - name: Summarize App Service deployment
+        env:
+          API_IMAGE: ${{ needs.images.outputs.api_image }}
+          WEB_IMAGE: ${{ needs.images.outputs.web_image }}
+          API_APP: ${{ vars.APP_SERVICE_API_NAME }}
+          WEB_APP: ${{ vars.APP_SERVICE_WEB_NAME }}
+          RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+        run: |
+          {
+            echo "## App Service deployment plan"
+            echo ""
+            echo "- Resource group: \`$RESOURCE_GROUP\`"
+            echo "- API Web App: \`$API_APP\` will use \`$API_IMAGE\`"
+            echo "- Frontend Web App: \`$WEB_APP\` will use \`$WEB_IMAGE\`"
+            echo "- No Azure infrastructure or database schema is changed by this workflow."
+            echo "- Deployment waits for approval in the \`production-app-service\` environment."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    needs: [images, deployment-plan]
+    runs-on: ubuntu-latest
+    environment: production-app-service
+    steps:
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Update App Service containers
+        env:
+          API_IMAGE: ${{ needs.images.outputs.api_image }}
+          WEB_IMAGE: ${{ needs.images.outputs.web_image }}
+          API_APP: ${{ vars.APP_SERVICE_API_NAME }}
+          WEB_APP: ${{ vars.APP_SERVICE_WEB_NAME }}
+          RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          ACR_NAME: ${{ vars.ACR_NAME }}
+          ACR_LOGIN_SERVER: ${{ vars.ACR_LOGIN_SERVER }}
+          API_URL: ${{ vars.APP_SERVICE_API_URL }}
+        run: |
+          for value in "$API_APP" "$WEB_APP" "$RESOURCE_GROUP" "$ACR_LOGIN_SERVER" "$API_URL"; do
+            if [ -z "$value" ]; then
+              echo "Configure the App Service and Azure repository variables before deploying." >&2
+              exit 1
+            fi
+          done
+          az webapp config set --resource-group "$RESOURCE_GROUP" --name "$API_APP" \
+            --generic-configurations '{"acrUseManagedIdentityCreds":true}'
+          az webapp config set --resource-group "$RESOURCE_GROUP" --name "$WEB_APP" \
+            --generic-configurations '{"acrUseManagedIdentityCreds":true}'
+          az webapp config container set --resource-group "$RESOURCE_GROUP" --name "$API_APP" \
+            --container-image-name "$API_IMAGE" \
+            --container-registry-url "https://$ACR_LOGIN_SERVER"
+          az webapp config container set --resource-group "$RESOURCE_GROUP" --name "$WEB_APP" \
+            --container-image-name "$WEB_IMAGE" \
+            --container-registry-url "https://$ACR_LOGIN_SERVER"
+          az webapp restart --resource-group "$RESOURCE_GROUP" --name "$API_APP"
+          az webapp restart --resource-group "$RESOURCE_GROUP" --name "$WEB_APP"
+          curl --fail --retry 20 --retry-delay 15 --retry-all-errors "${API_URL%/}/health"
